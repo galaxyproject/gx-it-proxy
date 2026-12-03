@@ -4,6 +4,7 @@ import url from "url";
 import path from "path";
 import fs from "fs";
 import os from "os";
+import net from "net";
 import axios from "axios";
 import axiosRetry from "axios-retry";
 import sqlite3 from "sqlite3";
@@ -11,6 +12,8 @@ import sqlite3 from "sqlite3";
 import { main } from "../lib/main.js";
 import { DynamicProxy } from "../lib/proxy.js";
 import { mapFor } from "../lib/mapper.js";
+import { renderPage } from "../lib/pages.js";
+import packageInfo from "../package.json";
 
 // Needed because we can’t figure out how to wait on the proxy server to get
 // setup (server.listening stays false forever). This greatly reduces transient
@@ -484,4 +487,404 @@ describe("Mapper", () => {
       map._stop();
     },
   );
+});
+
+describe("Unavailable targets", () => {
+  useTestServer();
+
+  const GALAXY_PORT = 9001;
+  const CLOSED_PORT = 9002;
+  const galaxyStates = {};
+  let galaxyRequests = 0;
+  const galaxyServer = http.createServer((req, res) => {
+    galaxyRequests++;
+    const key = new URL(req.url, "http://localhost").pathname.split("/")[3];
+    const body = galaxyStates[key] || { state: "not_found" };
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify(body));
+  });
+
+  beforeAll(async () => {
+    galaxyServer.listen(GALAXY_PORT);
+    await waitForServer(galaxyServer, true);
+  });
+
+  afterAll(async () => {
+    galaxyServer.close();
+    await waitForServer(galaxyServer, false);
+  });
+
+  const sessionMap = {
+    deadkey: {
+      token: "deadtoken",
+      target: { host: "localhost", port: CLOSED_PORT },
+    },
+    livekey: {
+      token: "livetoken",
+      target: { host: "localhost", port: TEST_PORT },
+    },
+  };
+
+  const withProxy = async (port, options, fn) => {
+    const proxy = new DynamicProxy({ port, sessionMap, ...options });
+    proxy.listen();
+    try {
+      await fn(proxy);
+    } finally {
+      proxy.close();
+    }
+  };
+
+  const get = (port, host, options = {}) =>
+    axios.request({
+      url: `http://localhost:${port}/README.md`,
+      method: options.method || "GET",
+      headers: { host, ...options.headers },
+      validateStatus: () => true,
+    });
+
+  const html = { accept: "text/html,application/xhtml+xml,*/*;q=0.8" };
+
+  it("should describe an unknown target as unknown without Galaxy", async () => {
+    await withProxy(5400, {}, async () => {
+      const res = await get(5400, "nokey-notoken.usegalaxy.org", {
+        headers: html,
+      });
+      expect(res.status).toBe(503);
+      expect(res.headers["x-gxit-proxy-state"]).toBe("unknown");
+      expect(res.headers["retry-after"]).toBe("5");
+      expect(res.headers["cache-control"]).toBe("no-store");
+      expect(res.headers["content-type"]).toContain("text/html");
+      expect(res.data).toContain("starting or stopping");
+      expect(res.data).toContain("<script>");
+    });
+  });
+
+  it("should report an ended Interactive Tool", async () => {
+    galaxyStates.endedkey = { state: "ended", job_state: "ok" };
+    await withProxy(
+      5401,
+      { galaxyUrl: `http://localhost:${GALAXY_PORT}` },
+      async () => {
+        const res = await get(5401, "endedkey-tok.usegalaxy.org", {
+          headers: html,
+        });
+        expect(res.status).toBe(410);
+        expect(res.headers["x-gxit-proxy-state"]).toBe("ended");
+        expect(res.headers["x-gxit-job-state"]).toBe("ok");
+        expect(res.data).toContain("Job state: ok.");
+        expect(res.data).not.toContain("<script>");
+
+        const text = await get(5401, "endedkey-tok.usegalaxy.org");
+        expect(text.status).toBe(410);
+        expect(text.headers["content-type"]).toContain("text/plain");
+        expect(text.data).toBe(
+          "This Interactive Tool has ended. Job state: ok. You can close this tab.\n",
+        );
+      },
+    );
+  });
+
+  it("should report an Interactive Tool Galaxy does not know", async () => {
+    await withProxy(
+      5402,
+      { galaxyUrl: `http://localhost:${GALAXY_PORT}` },
+      async () => {
+        const res = await get(5402, "missingkey-tok.usegalaxy.org");
+        expect(res.status).toBe(404);
+        expect(res.headers["x-gxit-proxy-state"]).toBe("not-found");
+      },
+    );
+  });
+
+  it("should report a running Interactive Tool that refuses connections as starting", async () => {
+    galaxyStates.deadkey = { state: "running", job_state: "running" };
+    await withProxy(
+      5403,
+      { galaxyUrl: `http://localhost:${GALAXY_PORT}` },
+      async () => {
+        const res = await get(5403, "deadkey-deadtoken.usegalaxy.org");
+        expect(res.status).toBe(503);
+        expect(res.headers["x-gxit-proxy-state"]).toBe("starting");
+        expect(res.headers["retry-after"]).toBe("5");
+      },
+    );
+  });
+
+  it("should report a stopping Interactive Tool", async () => {
+    galaxyStates.stoppingkey = { state: "stopping", job_state: "stop" };
+    await withProxy(
+      5404,
+      { galaxyUrl: `http://localhost:${GALAXY_PORT}` },
+      async () => {
+        const res = await get(5404, "stoppingkey-tok.usegalaxy.org", {
+          method: "HEAD",
+        });
+        expect(res.status).toBe(503);
+        expect(res.headers["x-gxit-proxy-state"]).toBe("stopping");
+        expect(res.data).toBe("");
+      },
+    );
+  });
+
+  it("should describe the state as unknown when Galaxy cannot be reached", async () => {
+    await withProxy(
+      5405,
+      { galaxyUrl: `http://localhost:${CLOSED_PORT}` },
+      async (proxy) => {
+        const res = await get(5405, "deadkey-deadtoken.usegalaxy.org");
+        expect(res.status).toBe(503);
+        expect(res.headers["x-gxit-proxy-state"]).toBe("unknown");
+        expect(proxy.galaxy.status().last_error).toBe("TypeError");
+      },
+    );
+  });
+
+  it("should cache Galaxy's answers", async () => {
+    galaxyStates.cachedkey = { state: "starting", job_state: "queued" };
+    await withProxy(
+      5406,
+      { galaxyUrl: `http://localhost:${GALAXY_PORT}` },
+      async () => {
+        const before = galaxyRequests;
+        for (let i = 0; i < 3; i++) {
+          const res = await get(5406, "cachedkey-tok.usegalaxy.org");
+          expect(res.headers["x-gxit-proxy-state"]).toBe("starting");
+        }
+        expect(galaxyRequests - before).toBe(1);
+      },
+    );
+  });
+
+  it("should drop job states Galaxy does not define", async () => {
+    galaxyStates.oddkey = { state: "ended", job_state: "<b>odd</b>" };
+    await withProxy(
+      5407,
+      { galaxyUrl: `http://localhost:${GALAXY_PORT}` },
+      async () => {
+        const res = await get(5407, "oddkey-tok.usegalaxy.org", {
+          headers: html,
+        });
+        expect(res.status).toBe(410);
+        expect(res.headers["x-gxit-job-state"]).toBeUndefined();
+        expect(res.data).not.toContain("odd");
+      },
+    );
+  });
+
+  it("should not mark responses from a reachable target", async () => {
+    await withProxy(5408, {}, async () => {
+      const res = await get(5408, "livekey-livetoken.usegalaxy.org");
+      expect(res.status).toBe(200);
+      expect(res.headers["x-gxit-proxy-state"]).toBeUndefined();
+    });
+  });
+
+  it("should close WebSocket upgrades to unknown targets", async () => {
+    await withProxy(5409, {}, async () => {
+      const response = await new Promise((resolve, reject) => {
+        const socket = net.connect(5409, "localhost", () => {
+          socket.write(
+            "GET /socket HTTP/1.1\r\nHost: nokey-notoken.usegalaxy.org\r\n" +
+              "Connection: Upgrade\r\nUpgrade: websocket\r\n" +
+              "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+          );
+        });
+        let data = "";
+        socket.on("data", (chunk) => (data += chunk));
+        socket.on("end", () => resolve(data));
+        socket.on("error", reject);
+      });
+      expect(response).toMatch(/^HTTP\/1.1 404 /);
+      const health = await axios.get(
+        "http://localhost:5409/_gx_it_proxy/health",
+      );
+      expect(health.status).toBe(200);
+    });
+  });
+});
+
+describe("Health", () => {
+  const dbPath = path.join(
+    os.tmpdir(),
+    `gxitproxy-health-test-${process.pid}.sqlite`,
+  );
+
+  const runSql = (statements) =>
+    new Promise((resolve, reject) => {
+      const db = new sqlite3.Database(dbPath, (err) => {
+        if (err) return reject(err);
+        db.exec(statements, (err) => {
+          db.close();
+          if (err) return reject(err);
+          resolve();
+        });
+      });
+    });
+
+  const health = (port) =>
+    axios.get(`http://localhost:${port}/_gx_it_proxy/health`, {
+      validateStatus: () => true,
+    });
+
+  const pollUntil = async (predicate, timeoutMs) => {
+    const start = Date.now();
+    while (!(await predicate())) {
+      if (Date.now() - start > timeoutMs) {
+        throw new Error("pollUntil timed out");
+      }
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+  };
+
+  afterEach(() => {
+    for (const suffix of ["", "-wal", "-shm", "-journal"]) {
+      try {
+        fs.unlinkSync(dbPath + suffix);
+      } catch {
+        /* ignore */
+      }
+    }
+  });
+
+  it(
+    "should report sessions, and a stale map once loading fails",
+    { timeout: 15000 },
+    async () => {
+      await runSql(
+        `CREATE TABLE gxitproxy (key text, key_type text, token text, host text, port integer, info text,
+                                 PRIMARY KEY (key, key_type));
+         INSERT INTO gxitproxy VALUES ('k1', 'interactivetoolentrypoint', 't1', 'localhost', 1, NULL);
+         INSERT INTO gxitproxy VALUES ('k2', 'interactivetoolentrypoint', 't2', 'localhost', 2, NULL);`,
+      );
+      const sessionMap = mapFor(dbPath);
+      const proxy = new DynamicProxy({ port: 5500, sessionMap });
+      proxy.listen();
+      try {
+        await pollUntil(
+          async () => (await health(5500)).data.sessions === 2,
+          5000,
+        );
+        const ok = await health(5500);
+        expect(ok.status).toBe(200);
+        expect(ok.headers["cache-control"]).toBe("no-store");
+        expect(ok.data.status).toBe("ok");
+        expect(ok.data.version).toBe(packageInfo.version);
+        expect(ok.data.map.source).toBe("sqlite");
+        expect(ok.data.map.last_error).toBeNull();
+        expect(ok.data.galaxy).toEqual({ url_configured: false });
+        expect(JSON.stringify(ok.data)).not.toContain(dbPath);
+        expect(JSON.stringify(ok.data)).not.toContain("t1");
+
+        fs.writeFileSync(dbPath, "this is not a sqlite database".repeat(100));
+        await pollUntil(async () => (await health(5500)).status === 503, 10000);
+        const stale = await health(5500);
+        expect(stale.data.status).toBe("stale");
+        expect(stale.data.map.last_error).toBe("SQLITE_NOTADB");
+        expect(stale.data.sessions).toBe(2);
+      } finally {
+        proxy.close();
+        sessionMap._stop();
+      }
+    },
+  );
+
+  it("should be served in path prefix mode", async () => {
+    const proxy = new DynamicProxy({
+      port: 5501,
+      sessionMap: {},
+      proxyPathPrefix: "/interactivetool/ep",
+    });
+    proxy.listen();
+    try {
+      const res = await health(5501);
+      expect(res.status).toBe(200);
+      expect(res.data.map.source).toBe("static");
+      const missing = await axios.get(
+        "http://localhost:5501/interactivetool/ep/nokey/notoken/",
+        { validateStatus: () => true },
+      );
+      expect(missing.headers["x-gxit-proxy-state"]).toBe("unknown");
+      const post = await axios.post(
+        "http://localhost:5501/_gx_it_proxy/health",
+        {},
+        { validateStatus: () => true },
+      );
+      expect(post.status).toBe(405);
+    } finally {
+      proxy.close();
+    }
+  });
+});
+
+describe("Waiting page", () => {
+  // Runs the page's script against stand-ins for the browser, answering its polls with the given headers in turn.
+  const runPage = async (answers) => {
+    const html = renderPage("unknown");
+    const script = html.match(/<script>([\s\S]*)<\/script>/)[1];
+    const elements = {
+      title: { textContent: "" },
+      detail: { textContent: "" },
+      spinner: { hidden: false },
+    };
+    const document = {
+      hidden: false,
+      getElementById: (id) => elements[id],
+      addEventListener: () => {},
+    };
+    const location = { href: "http://localhost/it/", reloaded: false };
+    location.reload = () => (location.reloaded = true);
+    const timers = [];
+    const delays = [];
+    const setTimeout = (fn, delay) => {
+      timers.push(fn);
+      delays.push(delay);
+    };
+    let polls = 0;
+    const fetch = async (url, options) => {
+      expect(url).toBe(location.href);
+      expect(options.method).toBe("HEAD");
+      return { headers: new Headers(answers[polls++]) };
+    };
+    new Function(
+      "document",
+      "location",
+      "fetch",
+      "setTimeout",
+      "clearTimeout",
+      script,
+    )(document, location, fetch, setTimeout, () => {});
+    while (timers.length) {
+      await timers.shift()();
+    }
+    return { elements, location, polls, delays };
+  };
+
+  it("should follow the state and open the tool once it answers", async () => {
+    const { elements, location, polls, delays } = await runPage([
+      { "X-GxIT-Proxy-State": "starting" },
+      { "X-GxIT-Proxy-State": "starting" },
+      {},
+    ]);
+    expect(polls).toBe(3);
+    expect(delays).toEqual([2000, 3000, 4500]);
+    expect(elements.title.textContent).toBe(
+      "This Interactive Tool is starting.",
+    );
+    expect(location.reloaded).toBe(true);
+  });
+
+  it("should stop polling once the tool has ended", async () => {
+    const { elements, location, polls } = await runPage([
+      { "X-GxIT-Proxy-State": "stopping" },
+      { "X-GxIT-Proxy-State": "ended", "X-GxIT-Job-State": "<i>ok</i>" },
+    ]);
+    expect(polls).toBe(2);
+    expect(location.reloaded).toBe(false);
+    expect(elements.spinner.hidden).toBe(true);
+    expect(elements.title.textContent).toBe("This Interactive Tool has ended.");
+    expect(elements.detail.textContent).toBe(
+      "Job state: <i>ok</i>. You can close this tab.",
+    );
+  });
 });
