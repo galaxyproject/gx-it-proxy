@@ -372,6 +372,33 @@ describe("Main function", () => {
 
     proxy.close();
   });
+
+  it.skipIf(!pgNativeAvailable)(
+    "should poll PostgreSQL at the given interval",
+    async () => {
+      const consoleError = vi
+        .spyOn(console, "error")
+        .mockImplementation(() => {});
+      const proxy = main([
+        "nodejs",
+        "coolproxy",
+        "--port",
+        "5301",
+        "--sessions",
+        "postgresql://127.0.0.1:1/gxitproxy",
+        "--pollingInterval",
+        "1000",
+      ]);
+      try {
+        // a new session can take a polling interval, plus a second, to reach the map
+        expect(proxy.unavailableGraceMs).toBe(2000);
+      } finally {
+        proxy.close();
+        proxy.sessionMap._stop();
+        consoleError.mockRestore();
+      }
+    },
+  );
 });
 
 describe("Mapper", () => {
