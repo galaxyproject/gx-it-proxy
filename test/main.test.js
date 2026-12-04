@@ -719,6 +719,12 @@ describe("Unreachable Interactive Tools", () => {
       ...options,
     });
     proxy.listen();
+    // raw sockets, unlike axios here, don't retry a connection the proxy isn't accepting yet
+    if (!proxy.proxy_server.listening) {
+      await new Promise((resolve) =>
+        proxy.proxy_server.once("listening", resolve),
+      );
+    }
     try {
       await fn(proxy);
     } finally {
