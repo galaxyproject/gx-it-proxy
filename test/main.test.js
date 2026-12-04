@@ -355,6 +355,45 @@ describe("DynamicProxy", () => {
       innerProxy.close();
       outerProxy.close();
     });
+
+    it("should describe a forwarded target that refuses connections as starting", async () => {
+      const sessionMap = {
+        deadkey: {
+          token: "deadtoken",
+          target: { host: "localhost", port: 9002 },
+        },
+      };
+      const outerProxy = new DynamicProxy({
+        port: 5202,
+        sessionMap,
+        forwardIP: "localhost",
+        forwardPort: 5203,
+      });
+      const innerProxy = new DynamicProxy({ port: 5203 });
+      outerProxy.listen();
+      innerProxy.listen();
+      try {
+        const request = () =>
+          axios.get("http://localhost:5202/README.md", {
+            headers: { host: "deadkey-deadtoken.usegalaxy.org" },
+            validateStatus: () => true,
+          });
+        const first = await request();
+        expect(first.status).toBe(503);
+        expect(first.headers["x-gxit-proxy-state"]).toBe("starting");
+        // the inner proxy's answer was not the tool's, so the tool has never answered
+        innerProxy.close();
+        await new Promise((resolve) =>
+          innerProxy.proxy_server.on("close", resolve),
+        );
+        const second = await request();
+        expect(second.status).toBe(503);
+        expect(second.headers["x-gxit-proxy-state"]).toBe("starting");
+      } finally {
+        innerProxy.close();
+        outerProxy.close();
+      }
+    });
   });
 });
 
