@@ -12,6 +12,7 @@ import url from "url";
 import path from "path";
 import fs from "fs";
 import os from "os";
+import net from "net";
 import axios from "axios";
 import axiosRetry from "axios-retry";
 import sqlite3 from "sqlite3";
@@ -20,6 +21,7 @@ import { createRequire } from "module";
 import { main } from "../lib/main.js";
 import { DynamicProxy } from "../lib/proxy.js";
 import { mapFor } from "../lib/mapper.js";
+import { renderPage } from "../lib/pages.js";
 
 let pgNativeAvailable = true;
 try {
@@ -528,6 +530,32 @@ describe("Mapper", () => {
     },
   );
 
+  describe("with a proxy", () => {
+    useTestServer();
+
+    it(
+      "should proxy a session added to the sqlite file just before the request",
+      { timeout: 15000 },
+      async () => {
+        await createDb();
+        const sessionMap = mapFor(dbPath);
+        const proxy = new DynamicProxy({ port: 5410, sessionMap });
+        proxy.listen();
+        try {
+          await insertRow("racekey", "localhost", TEST_PORT);
+          // the proxy hasn't reloaded the file yet, and waits for the session
+          expect(sessionMap.racekey).toBeUndefined();
+          await verifyProxyOnPort(5410, {
+            host: "racekey-tok123.usegalaxy.org",
+          });
+        } finally {
+          proxy.close();
+          sessionMap._stop();
+        }
+      },
+    );
+  });
+
   it.skipIf(!pgNativeAvailable)(
     "should not crash when the PostgreSQL database cannot be reached",
     async () => {
@@ -545,4 +573,236 @@ describe("Mapper", () => {
       }
     },
   );
+});
+
+describe("Unreachable Interactive Tools", () => {
+  useTestServer();
+
+  // nothing listens here, like an Interactive Tool whose app hasn't started
+  const CLOSED_PORT = 9002;
+  const html = { accept: "text/html,application/xhtml+xml,*/*;q=0.8" };
+
+  const sessionMap = () => ({
+    deadkey: {
+      token: "deadtoken",
+      target: { host: "localhost", port: CLOSED_PORT },
+    },
+    livekey: {
+      token: "livetoken",
+      target: { host: "localhost", port: TEST_PORT },
+    },
+    // a row whose host Galaxy hasn't filled in yet, as the mapper reads it
+    nullkey: { token: "nulltoken", target: { host: null, port: NaN } },
+  });
+
+  const withProxy = async (port, options, fn) => {
+    const proxy = new DynamicProxy({
+      port,
+      sessionMap: sessionMap(),
+      ...options,
+    });
+    proxy.listen();
+    try {
+      await fn(proxy);
+    } finally {
+      proxy.close();
+    }
+  };
+
+  const get = (port, host, options = {}) =>
+    axios.request({
+      url: `http://localhost:${port}${options.path || "/README.md"}`,
+      method: options.method || "GET",
+      headers: { host, ...options.headers },
+      validateStatus: () => true,
+    });
+
+  const upgrade = (port, host) =>
+    new Promise((resolve, reject) => {
+      const socket = net.connect(port, "localhost", () => {
+        socket.write(
+          `GET /socket HTTP/1.1\r\nHost: ${host}\r\n` +
+            "Connection: Upgrade\r\nUpgrade: websocket\r\n" +
+            "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        );
+      });
+      let data = "";
+      socket.on("data", (chunk) => (data += chunk));
+      socket.on("close", () => resolve(data));
+      socket.on("error", reject);
+    });
+
+  it("should describe a session whose target refuses connections as starting", async () => {
+    await withProxy(5400, {}, async () => {
+      const page = await get(5400, "deadkey-deadtoken.usegalaxy.org", {
+        headers: html,
+      });
+      expect(page.status).toBe(503);
+      expect(page.headers["x-gxit-proxy-state"]).toBe("starting");
+      expect(page.headers["retry-after"]).toBe("5");
+      expect(page.headers["cache-control"]).toBe("no-store");
+      expect(page.headers["content-type"]).toContain("text/html");
+      expect(page.data).toContain("isn't responding yet");
+      expect(page.data).toContain("<script>");
+
+      const text = await get(5400, "deadkey-deadtoken.usegalaxy.org");
+      expect(text.status).toBe(503);
+      expect(text.headers["x-gxit-proxy-state"]).toBe("starting");
+      expect(text.headers["content-type"]).toContain("text/plain");
+      expect(text.data).toBe(
+        "This Interactive Tool isn't responding yet. It is probably still starting. " +
+          "This page opens it as soon as it responds.\n",
+      );
+
+      const live = await get(5400, "livekey-livetoken.usegalaxy.org");
+      expect(live.status).toBe(200);
+      expect(live.headers["x-gxit-proxy-state"]).toBeUndefined();
+    });
+  });
+
+  it("should not proxy a session without a host to localhost:80", async () => {
+    await withProxy(5401, {}, async () => {
+      const res = await get(5401, "nullkey-nulltoken.usegalaxy.org");
+      expect(res.status).toBe(503);
+      expect(res.headers["x-gxit-proxy-state"]).toBe("starting");
+    });
+  });
+
+  it("should describe a request without a session as unavailable once the grace period has passed", async () => {
+    const galaxyLink = "https://usegalaxy.org/?a=1&b=2";
+    await withProxy(5402, { unavailableGraceMs: 600, galaxyLink }, async () => {
+      const start = Date.now();
+      const page = await get(5402, "nokey-notoken.usegalaxy.org", {
+        headers: html,
+      });
+      expect(Date.now() - start).toBeGreaterThanOrEqual(500);
+      expect(page.status).toBe(404);
+      expect(page.headers["x-gxit-proxy-state"]).toBe("unavailable");
+      expect(page.headers["retry-after"]).toBeUndefined();
+      expect(page.data).toContain("This Interactive Tool isn't running.");
+      expect(page.data).toContain(
+        '<a href="https://usegalaxy.org/?a=1&amp;b=2">Back to Galaxy</a>',
+      );
+      expect(page.data).not.toContain("<script>");
+
+      // a wrong token is no session either
+      const text = await get(5402, "deadkey-wrongtoken.usegalaxy.org");
+      expect(text.status).toBe(404);
+      expect(text.data).toBe(
+        "This Interactive Tool isn't running. It was stopped or has ended.\n",
+      );
+    });
+  });
+
+  it("should proxy a session that appears during the grace period", async () => {
+    await withProxy(5403, { unavailableGraceMs: 3000 }, async (proxy) => {
+      setTimeout(() => {
+        proxy.sessionMap.newkey = {
+          token: "newtoken",
+          target: { host: "localhost", port: TEST_PORT },
+        };
+      }, 300);
+      const res = await get(5403, "newkey-newtoken.usegalaxy.org");
+      expect(res.status).toBe(200);
+      expect(res.data).toContain("# A dynamic configurable reverse proxy");
+    });
+  });
+
+  it("should describe missing sessions in path-based mode", async () => {
+    await withProxy(
+      5404,
+      { proxyPathPrefix: "/interactivetool/ep" },
+      async () => {
+        const missing = await get(5404, "usegalaxy.org", {
+          path: "/interactivetool/ep/nokey/notoken/README.md",
+        });
+        expect(missing.status).toBe(404);
+        expect(missing.headers["x-gxit-proxy-state"]).toBe("unavailable");
+        const refused = await get(5404, "usegalaxy.org", {
+          path: "/interactivetool/ep/deadkey/deadtoken/README.md",
+        });
+        expect(refused.status).toBe(503);
+        expect(refused.headers["x-gxit-proxy-state"]).toBe("starting");
+      },
+    );
+  });
+
+  it("should answer WebSocket upgrades it cannot proxy with a status line", async () => {
+    await withProxy(5405, {}, async () => {
+      const missing = await upgrade(5405, "nokey-notoken.usegalaxy.org");
+      expect(missing).toMatch(/^HTTP\/1.1 404 Not Found\r\n/);
+      expect(missing).toContain("X-GxIT-Proxy-State: unavailable\r\n");
+      const refused = await upgrade(5405, "deadkey-deadtoken.usegalaxy.org");
+      expect(refused).toMatch(/^HTTP\/1.1 503 Service Unavailable\r\n/);
+      expect(refused).toContain("X-GxIT-Proxy-State: starting\r\n");
+    });
+  });
+});
+
+describe("Waiting page", () => {
+  // Runs the page's script against stand-ins for the browser, answering its polls with the given headers in turn.
+  const runPage = async (answers) => {
+    const html = renderPage("starting");
+    const script = html.match(/<script>([\s\S]*)<\/script>/)[1];
+    const elements = {
+      title: { textContent: "" },
+      detail: { textContent: "" },
+      spinner: { hidden: false },
+    };
+    const document = {
+      hidden: false,
+      getElementById: (id) => elements[id],
+      addEventListener: () => {},
+    };
+    const location = { href: "http://localhost/it/", reloaded: false };
+    location.reload = () => (location.reloaded = true);
+    const timers = [];
+    const delays = [];
+    const setTimeout = (fn, delay) => {
+      timers.push(fn);
+      delays.push(delay);
+    };
+    let polls = 0;
+    const fetch = async (url, options) => {
+      expect(url).toBe(location.href);
+      expect(options.method).toBe("HEAD");
+      return { headers: new Headers(answers[polls++]) };
+    };
+    new Function(
+      "document",
+      "location",
+      "fetch",
+      "setTimeout",
+      "clearTimeout",
+      script,
+    )(document, location, fetch, setTimeout, () => {});
+    while (timers.length) {
+      await timers.shift()();
+    }
+    return { elements, location, polls, delays };
+  };
+
+  it("should open the tool once it answers", async () => {
+    const { location, polls, delays } = await runPage([
+      { "X-GxIT-Proxy-State": "starting" },
+      { "X-GxIT-Proxy-State": "starting" },
+      {},
+    ]);
+    expect(polls).toBe(3);
+    expect(delays).toEqual([2000, 3000, 4500]);
+    expect(location.reloaded).toBe(true);
+  });
+
+  it("should stop polling once the tool is unavailable", async () => {
+    const { elements, location, polls } = await runPage([
+      { "X-GxIT-Proxy-State": "starting" },
+      { "X-GxIT-Proxy-State": "unavailable" },
+    ]);
+    expect(polls).toBe(2);
+    expect(location.reloaded).toBe(false);
+    expect(elements.spinner.hidden).toBe(true);
+    expect(elements.title.textContent).toBe(
+      "This Interactive Tool isn't running.",
+    );
+  });
 });
