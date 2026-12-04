@@ -687,6 +687,48 @@ describe("Unreachable Interactive Tools", () => {
     });
   });
 
+  it("should describe a session whose target stopped answering as unresponsive", async () => {
+    // an Interactive Tool that answers, and whose container then exits
+    const FLAKY_PORT = 9003;
+    const app = http.createServer((req, res) => res.end("moo cow\n"));
+    app.listen(FLAKY_PORT);
+    await waitForServer(app, true);
+    await withProxy(5406, {}, async (proxy) => {
+      proxy.sessionMap.flakykey = {
+        token: "flakytoken",
+        target: { host: "localhost", port: FLAKY_PORT },
+      };
+      const host = "flakykey-flakytoken.usegalaxy.org";
+      const running = await get(5406, host);
+      expect(running.status).toBe(200);
+
+      app.closeAllConnections();
+      app.close();
+      await waitForServer(app, false);
+
+      const page = await get(5406, host, { headers: html });
+      expect(page.status).toBe(503);
+      expect(page.headers["x-gxit-proxy-state"]).toBe("unresponsive");
+      expect(page.data).toContain("This Interactive Tool stopped responding.");
+      expect(page.data).toContain("<script>");
+      const text = await get(5406, host);
+      expect(text.data).toBe(
+        "This Interactive Tool stopped responding. It may have crashed or been stopped. " +
+          "This page opens it again if it comes back.\n",
+      );
+      const socket = await upgrade(5406, host);
+      expect(socket).toContain("X-GxIT-Proxy-State: unresponsive\r\n");
+
+      // a target that hasn't answered yet, e.g. after Galaxy resubmitted the job, is starting again
+      proxy.sessionMap.flakykey = {
+        token: "flakytoken",
+        target: { host: "localhost", port: CLOSED_PORT },
+      };
+      const moved = await get(5406, host);
+      expect(moved.headers["x-gxit-proxy-state"]).toBe("starting");
+    });
+  });
+
   it("should not proxy a session without a host to localhost:80", async () => {
     await withProxy(5401, {}, async () => {
       const res = await get(5401, "nullkey-nulltoken.usegalaxy.org");

@@ -63,7 +63,8 @@ have:
 
 | `X-GxIT-Proxy-State` | status | meaning |
 |---|---|---|
-| `starting` | 503 | There is a session, but its target refuses the connection (or has no host yet). The tool isn't listening yet, or its container has exited and Galaxy is finishing the job. The page polls and opens the tool once it answers. |
+| `starting` | 503 | There is a session, but its target refuses the connection (or has no host yet), and hasn't answered before: the tool isn't listening yet. The page polls and opens the tool once it answers. |
+| `unresponsive` | 503 | There is a session whose target answered before, but now refuses the connection: its container exited or its app crashed, and Galaxy may be finishing the job. The page keeps polling, opens the tool if it comes back, and says it isn't running once Galaxy removes the session. The proxy remembers which targets answered only in memory, so after a restart it says `starting` instead. |
 | `unavailable` | 404 | There is no session for this key and token. The tool was stopped or has ended, or never existed. |
 
 Galaxy adds a session before it hands the Interactive Tool's URL to anyone, but
