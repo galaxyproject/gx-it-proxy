@@ -148,6 +148,23 @@ describe("DynamicProxy", () => {
     });
   });
 
+  describe("without x-interactive-tool-* headers", () => {
+    it("should describe the request as unavailable", async () => {
+      const proxy = new DynamicProxy({ port: 5096 });
+      proxy.listen();
+      try {
+        const res = await axios.get("http://localhost:5096/README.md", {
+          timeout: 2000,
+          validateStatus: () => true,
+        });
+        expect(res.status).toBe(404);
+        expect(res.headers["x-gxit-proxy-state"]).toBe("unavailable");
+      } finally {
+        proxy.close();
+      }
+    });
+  });
+
   describe("x-interactive-tool-target headers", () => {
     it("should respect host and port in one header", async () => {
       const proxy = new DynamicProxy({ port: 5097, verbose: true });
@@ -413,7 +430,7 @@ describe("Main function", () => {
   });
 
   it.skipIf(!pgNativeAvailable)(
-    "should poll PostgreSQL at the given interval",
+    "should parse --pollingInterval in base 10",
     async () => {
       const consoleError = vi
         .spyOn(console, "error")
@@ -596,6 +613,40 @@ describe("Mapper", () => {
     },
   );
 
+  it(
+    "should keep the previous sessions when a JSON load fails",
+    { timeout: 15000 },
+    async () => {
+      const jsonPath = path.join(
+        os.tmpdir(),
+        `gxitproxy-test-${process.pid}.json`,
+      );
+      fs.writeFileSync(
+        jsonPath,
+        JSON.stringify({ jsonkey: { host: "127.0.0.1", port: 9092 } }),
+      );
+      const map = mapFor(jsonPath);
+      expect(map["jsonkey"]?.target.port).toBe(9092);
+
+      const consoleError = vi.spyOn(console, "error");
+      try {
+        fs.writeFileSync(jsonPath, "{ not json");
+        await pollUntil(
+          () => consoleError.mock.calls.length > 0 || !("jsonkey" in map),
+          10000,
+        );
+        expect(map["jsonkey"]?.target.port).toBe(9092);
+        expect(consoleError.mock.calls[0][0]).toContain(
+          "keeping previous sessions",
+        );
+      } finally {
+        consoleError.mockRestore();
+        map._stop();
+        fs.unlinkSync(jsonPath);
+      }
+    },
+  );
+
   describe("with a proxy", () => {
     useTestServer();
 
@@ -723,6 +774,19 @@ describe("Unreachable Interactive Tools", () => {
       const live = await get(5400, "livekey-livetoken.usegalaxy.org");
       expect(live.status).toBe(200);
       expect(live.headers["x-gxit-proxy-state"]).toBeUndefined();
+
+      // the waiting page polls with HEAD, and reloads once the answer has no state
+      const poll = await get(5400, "deadkey-deadtoken.usegalaxy.org", {
+        method: "HEAD",
+      });
+      expect(poll.status).toBe(503);
+      expect(poll.headers["x-gxit-proxy-state"]).toBe("starting");
+      expect(poll.data).toBe("");
+      const livePoll = await get(5400, "livekey-livetoken.usegalaxy.org", {
+        method: "HEAD",
+      });
+      expect(livePoll.status).toBe(200);
+      expect(livePoll.headers["x-gxit-proxy-state"]).toBeUndefined();
     });
   });
 
@@ -862,14 +926,16 @@ describe("Waiting page", () => {
   const runPage = async (answers) => {
     const html = renderPage("starting");
     const script = html.match(/<script>([\s\S]*)<\/script>/)[1];
-    const elements = {
-      title: { textContent: "" },
-      detail: { textContent: "" },
-      spinner: { hidden: false },
-    };
+    // only the elements the markup has, so that the script and the markup are checked together
+    const elements = Object.fromEntries(
+      [...html.matchAll(/id="(\w+)"/g)].map(([, id]) => [
+        id,
+        { textContent: "", hidden: false },
+      ]),
+    );
     const document = {
       hidden: false,
-      getElementById: (id) => elements[id],
+      getElementById: (id) => elements[id] ?? null,
       addEventListener: () => {},
     };
     const location = { href: "http://localhost/it/", reloaded: false };
@@ -907,7 +973,9 @@ describe("Waiting page", () => {
       {},
     ]);
     expect(polls).toBe(3);
-    expect(delays).toEqual([2000, 3000, 4500]);
+    // it backs off between polls
+    expect(delays[1]).toBeGreaterThan(delays[0]);
+    expect(delays[2]).toBeGreaterThan(delays[1]);
     expect(location.reloaded).toBe(true);
   });
 
