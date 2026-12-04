@@ -802,6 +802,16 @@ describe("Unreachable Interactive Tools", () => {
     });
   });
 
+  it("should not wait for a session for a request without a key and token", async () => {
+    await withProxy(5407, { unavailableGraceMs: 3000 }, async () => {
+      const start = Date.now();
+      const res = await get(5407, "usegalaxy.org");
+      expect(Date.now() - start).toBeLessThan(1000);
+      expect(res.status).toBe(404);
+      expect(res.headers["x-gxit-proxy-state"]).toBe("unavailable");
+    });
+  });
+
   it("should proxy a session that appears during the grace period", async () => {
     await withProxy(5403, { unavailableGraceMs: 3000 }, async (proxy) => {
       setTimeout(() => {
