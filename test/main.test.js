@@ -1,4 +1,12 @@
-import { describe, it, beforeAll, afterAll, afterEach, expect } from "vitest";
+import {
+  describe,
+  it,
+  beforeAll,
+  afterAll,
+  afterEach,
+  expect,
+  vi,
+} from "vitest";
 import http from "http";
 import url from "url";
 import path from "path";
@@ -7,10 +15,18 @@ import os from "os";
 import axios from "axios";
 import axiosRetry from "axios-retry";
 import sqlite3 from "sqlite3";
+import { createRequire } from "module";
 
 import { main } from "../lib/main.js";
 import { DynamicProxy } from "../lib/proxy.js";
 import { mapFor } from "../lib/mapper.js";
+
+let pgNativeAvailable = true;
+try {
+  createRequire(import.meta.url)("pg-native");
+} catch {
+  pgNativeAvailable = false;
+}
 
 // Needed because we can’t figure out how to wait on the proxy server to get
 // setup (server.listening stays false forever). This greatly reduces transient
@@ -482,6 +498,51 @@ describe("Mapper", () => {
       await pollUntil(() => !("testkey2" in map), 10000);
 
       map._stop();
+    },
+  );
+
+  it(
+    "should keep the previous sessions when a sqlite load fails",
+    { timeout: 15000 },
+    async () => {
+      await createDb();
+      await insertRow("testkey3", "127.0.0.1", 9091);
+      const map = mapFor(dbPath);
+      await pollUntil(() => "testkey3" in map, 10000);
+
+      const consoleError = vi.spyOn(console, "error");
+      try {
+        fs.writeFileSync(dbPath, "this is not a sqlite database".repeat(100));
+        await pollUntil(
+          () => consoleError.mock.calls.length > 0 || !("testkey3" in map),
+          10000,
+        );
+        expect(map["testkey3"]?.target.port).toBe(9091);
+        expect(consoleError.mock.calls[0][0]).toContain(
+          "keeping previous sessions",
+        );
+      } finally {
+        consoleError.mockRestore();
+        map._stop();
+      }
+    },
+  );
+
+  it.skipIf(!pgNativeAvailable)(
+    "should not crash when the PostgreSQL database cannot be reached",
+    async () => {
+      const consoleError = vi.spyOn(console, "error");
+      try {
+        const map = mapFor("postgresql://127.0.0.1:1/gxitproxy", 0);
+        expect(Object.keys(map)).toEqual([]);
+        expect(consoleError.mock.calls[0][0]).toContain(
+          "keeping previous sessions",
+        );
+        // let the failed LISTEN connection report its error too
+        await pollUntil(() => consoleError.mock.calls.length > 1, 5000);
+      } finally {
+        consoleError.mockRestore();
+      }
     },
   );
 });
