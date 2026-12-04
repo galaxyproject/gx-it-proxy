@@ -51,3 +51,28 @@ FOR EACH ROW EXECUTE FUNCTION notify_gxitproxy();
 Although it is possible to disable polling using `--pollingInterval 0`, it is
 strongly discouraged, as the delivery of asynchronous notifications is not
 guaranteed.
+
+## Unreachable Interactive Tools
+
+When the proxy can't pass a request on, it says why instead of returning a bare
+502. It knows only its session map, and never asks Galaxy. Browsers loading a
+page get an HTML page. All other requests get one line of plain text, and
+WebSocket upgrades get only a status line. Every such response carries an
+`X-GxIT-Proxy-State` header, which responses from an Interactive Tool never
+have:
+
+| `X-GxIT-Proxy-State` | status | meaning |
+|---|---|---|
+| `starting` | 503 | There is a session, but its target refuses the connection (or has no host yet), and hasn't answered before: the tool isn't listening yet. The page polls and opens the tool once it answers. |
+| `unresponsive` | 503 | There is a session whose target answered before, but now refuses the connection: its container exited or its app crashed, and Galaxy may be finishing the job. The page keeps polling, opens the tool if it comes back, and says it isn't running once Galaxy removes the session. The proxy remembers which targets answered only in memory, so after a restart it says `starting` instead. |
+| `unavailable` | 404 | There is no session for this key and token. The tool was stopped or has ended, or never existed. |
+
+Galaxy adds a session before it hands the Interactive Tool's URL to anyone, but
+the proxy may not have loaded it yet. A request without a session therefore
+waits for one to appear before it is answered with `unavailable`: for
+PostgreSQL, which is polled, up to the polling interval plus one second; for
+sqlite and JSON files, which are watched, one second (three for sqlite on
+macOS, where the file is polled every two seconds).
+
+`--galaxyLink <url>` adds a "Back to Galaxy" link to the page. The proxy never
+requests this URL.
