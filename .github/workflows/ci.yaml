@@ -6,7 +6,7 @@ jobs:
 
     strategy:
       matrix:
-        node: [20.x, 22.x]
+        node: [22.x, 24.x]
 
     steps:
     - uses: actions/checkout@v4
