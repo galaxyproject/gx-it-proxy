@@ -13,6 +13,7 @@ import path from "path";
 import fs from "fs";
 import os from "os";
 import net from "net";
+import { spawnSync } from "child_process";
 import axios from "axios";
 import axiosRetry from "axios-retry";
 import sqlite3 from "sqlite3";
@@ -455,6 +456,50 @@ describe("Main function", () => {
       }
     },
   );
+});
+
+describe("gx-it-proxy-create-db", () => {
+  const createDb = path.join(
+    path.dirname(url.fileURLToPath(import.meta.url)),
+    "../lib/createdb.js",
+  );
+
+  it("creates the gxitproxy table in a sqlite file", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gxitproxy-createdb-"));
+    const dbPath = path.join(dir, "sessions.sqlite");
+    try {
+      const result = spawnSync(process.execPath, [
+        createDb,
+        "--sessions",
+        dbPath,
+      ]);
+      expect(result.stderr.toString()).toBe("");
+      expect(result.status).toBe(0);
+      const columns = await new Promise((resolve, reject) => {
+        const db = new sqlite3.Database(dbPath);
+        db.all("PRAGMA table_info(gxitproxy)", (err, rows) => {
+          db.close();
+          err ? reject(err) : resolve(rows.map((row) => row.name));
+        });
+      });
+      expect(columns).toEqual([
+        "key",
+        "key_type",
+        "token",
+        "host",
+        "port",
+        "info",
+      ]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("requires --sessions", () => {
+    const result = spawnSync(process.execPath, [createDb]);
+    expect(result.status).not.toBe(0);
+    expect(result.stderr.toString()).toContain("--sessions");
+  });
 });
 
 describe("Mapper", () => {
