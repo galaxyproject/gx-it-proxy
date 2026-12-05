@@ -1,6 +1,6 @@
 {
   "name": "@galaxyproject/gx-it-proxy",
-  "version": "0.2.3",
+  "version": "0.3.0",
   "description": "A dynamic reverse proxy for Interactive Tools in Galaxy",
   "main": "lib/main.js",
   "bin": {
